@@ -12,7 +12,10 @@
 # its jars, hardened runtime, secure timestamp: Compose's signing), notarized by Apple (notarytool, App Store Connect
 # API key), stapled, then checked with Gatekeeper's own assessment, so it opens with no warning. Without the secrets
 # below, or if any step fails, the run fails and the previous release stays the latest: an unsigned .dmg is never
-# published again. Secrets (Settings > Secrets and variables > Actions):
+# built again. While any of these secrets is missing, the macOS builds are skipped: Windows and Linux are released
+# alone, and the new release carries the previous release's macOS installers unchanged, so the website's macOS links
+# keep working. Adding all five secrets brings the macOS builds back on the next run. Secrets (Settings > Secrets and
+# variables > Actions):
 #   MACOS_CERTIFICATE_P12        base64 of the "Developer ID Application" certificate and its private key (.p12)
 #   MACOS_CERTIFICATE_PASSWORD   the .p12's password
 #   APPLE_API_KEY_P8             base64 of the App Store Connect API key (.p8)
@@ -53,14 +56,24 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       sha: ${{ steps.plan.outputs.sha }}
       version: ${{ steps.plan.outputs.version }}
+      last: ${{ steps.plan.outputs.last }}
+      macos: ${{ steps.plan.outputs.macos }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           APP_TOKEN: ${{ secrets.MOB_READ_TOKEN }}
           FORCE: ${{ inputs.force || false }}
+          MACOS_SIGNING: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '' }}
         run: |
-          sha=$(GH_TOKEN="$APP_TOKEN" gh api "repos/$APP_REPO/commits/$APP_BRANCH" --jq .sha)
+          if [[ -z "$APP_TOKEN" ]]; then
+            echo "::error::Secret MOB_READ_TOKEN is missing."; exit 1
+          fi
+          if ! sha=$(GH_TOKEN="$APP_TOKEN" gh api "repos/$APP_REPO/commits/$APP_BRANCH" --jq .sha); then
+            echo "::error::MOB_READ_TOKEN cannot read $APP_REPO@$APP_BRANCH: renew it (fine-grained, Contents: read on $APP_REPO only)."
+            exit 1
+          fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not read $APP_REPO@$APP_BRANCH"; exit 1; }
           last=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/desktop-v" --jq '.[].ref' \
             | sed -n 's|^refs/tags/desktop-v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -n 1)
@@ -76,8 +89,24 @@ jobs:
           fi
           if [[ -z "$last" ]]; then version="1.0.0"; else
             IFS=. read -r major minor patch <<< "$last"; version="$major.$minor.$((patch + 1))"; fi
-          echo "Building $sha as $version (last: ${last:-none})"
-          { echo "build=true"; echo "sha=$sha"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+          targets='[
+            {"name":"windows-x64","os":"windows-latest","task":"packageMsi","format":"msi","gradlew":"./gradlew.bat"},
+            {"name":"linux-x64","os":"ubuntu-latest","task":"packageDeb","format":"deb","gradlew":"./gradlew"}]'
+          if [[ "$MACOS_SIGNING" == "true" ]]; then
+            macos=true
+            targets=$(jq -c '[
+              {"name":"macos-arm64","os":"macos-15","task":"packageDmg","format":"dmg","gradlew":"./gradlew"},
+              {"name":"macos-x64","os":"macos-15-intel","task":"packageDmg","format":"dmg","gradlew":"./gradlew"}] + .' <<< "$targets")
+          else
+            macos=false
+            echo "::warning::macOS signing secrets missing: macOS is skipped, the previous macOS installers are carried over."
+          fi
+          matrix=$(jq -c '{include: .}' <<< "$targets")
+          echo "Building $sha as $version (last: ${last:-none}, macOS: $macos)"
+          {
+            echo "build=true"; echo "sha=$sha"; echo "version=$version"; echo "last=$last"
+            echo "macos=$macos"; echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.name }}
@@ -87,12 +116,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - { name: macos-arm64, os: macos-15, task: packageDmg, format: dmg, gradlew: ./gradlew }
-          - { name: macos-x64, os: macos-15-intel, task: packageDmg, format: dmg, gradlew: ./gradlew }
-          - { name: windows-x64, os: windows-latest, task: packageMsi, format: msi, gradlew: ./gradlew.bat }
-          - { name: linux-x64, os: ubuntu-latest, task: packageDeb, format: deb, gradlew: ./gradlew }
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
@@ -238,16 +262,36 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # Without the macOS builds, the previous release's macOS installers are carried over unchanged (same files,
+      # same names), so the website's version-free macOS links do not break.
+      - name: Carry over the previous macOS installers
+        if: needs.plan.outputs.macos != 'true' && needs.plan.outputs.last != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAST: ${{ needs.plan.outputs.last }}
+        run: |
+          gh release download "desktop-v$LAST" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'vovoscan-*macos-*.dmg'
+          ls -l dist
+
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
           SHA: ${{ needs.plan.outputs.sha }}
+          MACOS: ${{ needs.plan.outputs.macos }}
+          LAST: ${{ needs.plan.outputs.last }}
         run: |
           (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          if [[ "$MACOS" == "true" ]]; then
+            mac_note="macOS: signed and notarized by Apple."
+          elif compgen -G "dist/*.dmg" > /dev/null; then
+            mac_note="macOS: unchanged from version $LAST, not rebuilt in this release."
+          else
+            mac_note="macOS: not available in this release."
+          fi
           notes=$(printf '%s\n\n%s\n\nSource: %s\n' \
             "Desktop installers: macOS Apple silicon and Intel (.dmg), Windows (.msi), Linux (.deb)." \
-            "macOS: signed and notarized by Apple. Windows: not signed yet, click More info, then Run anyway." \
+            "$mac_note Windows: not signed yet, click More info, then Run anyway." \
             "$SHA")
           gh release create "desktop-v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "vovoscan desktop $VERSION" --notes "$notes" --latest
